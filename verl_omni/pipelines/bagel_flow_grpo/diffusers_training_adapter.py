@@ -43,10 +43,22 @@ logger = logging.getLogger(__name__)
 
 @DiffusionModelBase.register("OmniBagelForConditionalGeneration", algorithm="flow_grpo")
 class BagelDiffusion(DiffusionModelBase):
-    """DiffusionModelBase wrapper for ``BagelForTraining`` (MoT)."""
+    """DiffusionModelBase wrapper for ``BagelForTraining`` (MoT).
+
+    For the FSDP/FSDP2 backend, ``build_module`` loads a standalone
+    :class:`BagelForTraining` from ``ema.safetensors``.  For the VeOmni
+    OmniModel backend (``strategy="veomni_omni"``), the engine builds the
+    model via VeOmni's :class:`OmniTrainer` and wraps it in
+    :class:`BagelOmniModuleWrapper`, so ``build_module`` returns ``None``.
+    """
 
     @classmethod
     def build_module(cls, model_config: DiffusionModelConfig, torch_dtype: torch.dtype):
+        # The VeOmni OmniModel backend builds the model via OmniTrainer;
+        # build_module is not called in that path.
+        strategy = getattr(model_config, "_engine_strategy", None)
+        if strategy == "veomni_omni":
+            return None
         logger.info("Loading BagelForTraining from %s", model_config.local_path)
         return BagelForTraining.from_pretrained(model_config.local_path, torch_dtype=torch_dtype)
 

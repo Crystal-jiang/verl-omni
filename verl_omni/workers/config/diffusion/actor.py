@@ -32,6 +32,8 @@ __all__ = [
     "DiffusionActorConfig",
     "FSDPDiffusionActorConfig",
     "VeOmniDiffusionActorConfig",
+    "VeOmniOmniEngineConfig",
+    "VeOmniOmniActorConfig",
 ]
 
 
@@ -67,7 +69,7 @@ class VeOmniDiffusionEngineConfig(EngineConfig):
     _mutable_fields = EngineConfig._mutable_fields | {"ulysses_parallel_size"}
 
     # VeOmni diffusion backend only supports FSDP2.
-    strategy: str = "veomni"
+    strategy: str = "veomni_omni"
     fsdp_size: int = -1
     ulysses_parallel_size: int = 1
     expert_parallel_size: int = 1
@@ -94,31 +96,14 @@ class VeOmniDiffusionEngineConfig(EngineConfig):
     causal_conv1d_implementation: str = "eager"
     chunk_gated_delta_rule_implementation: str = "eager"
 
-    def __post_init__(self):
-        super().__post_init__()
-        if self.strategy != "veomni":
-            raise ValueError(f"VeOmni diffusion engine requires strategy='veomni', got {self.strategy!r}")
-        if self.ulysses_parallel_size != 1:
-            raise NotImplementedError("VeOmni Qwen-Image diffusion backend does not support Ulysses SP yet.")
-
-
-@dataclass
-class VeOmniDiffusionOptimizerConfig(OptimizerConfig):
-    optimizer: str = "adamw"
-    lr_min: float = 0.0
-    lr_start: float = 0.0
-    lr_decay_ratio: float = 1.0
-    lr_scheduler_type: str = "constant"
-    eps: float = 1e-8
-    fused: bool = False
+    # OmniModel-specific: paths to the split-checkpoint modules/graph configs
+    modules_config_path: Optional[str] = None
+    train_graph_path: Optional[str] = None
 
     def __post_init__(self):
         super().__post_init__()
-        if self.lr_scheduler_type not in {"constant", "linear", "cosine"}:
-            raise ValueError(
-                f"Invalid VeOmni lr_scheduler_type={self.lr_scheduler_type!r}; "
-                "expected one of ['constant', 'linear', 'cosine']."
-            )
+        if self.strategy != "veomni_omni":
+            raise ValueError(f"VeOmni OmniModel engine requires strategy='veomni_omni', got {self.strategy!r}")
 
 
 @dataclass
@@ -189,3 +174,67 @@ class VeOmniDiffusionActorConfig(DiffusionActorConfig):
     def __post_init__(self):
         super().__post_init__()
         self.engine = self.veomni_config
+
+
+@dataclass
+class VeOmniOmniEngineConfig(EngineConfig):
+    """Config for the VeOmni OmniModel (multi-module) diffusion engine.
+
+    Unlike :class:`VeOmniDiffusionEngineConfig` (which wraps the single-model
+    ``DiTTrainer``), this config drives :class:`VeOmniOmniEngine` which wraps
+    VeOmni's :class:`OmniTrainer` to build and FSDP2-wrap a multi-module
+    OmniModel (e.g. BAGEL-7B-MoT).
+    """
+
+    _mutable_fields = EngineConfig._mutable_fields | {"ulysses_parallel_size"}
+
+    strategy: str = "veomni"
+    fsdp_size: int = -1
+    ulysses_parallel_size: int = 1
+    expert_parallel_size: int = 1
+    init_device: str = "meta"
+    reshard_after_forward: bool = True
+    forward_prefetch: bool = True
+    model_dtype: str = "bfloat16"
+    mixed_precision: bool = True
+    mixed_precision_param_dtype: str = "bfloat16"
+    mixed_precision_reduce_dtype: str = "float32"
+    mixed_precision_output_dtype: Optional[str] = None
+    mixed_precision_cast_forward_inputs: bool = True
+    enable_reentrant: bool = False
+    enable_activation_offload: bool = False
+    activation_gpu_limit: float = 0.0
+    attn_implementation: str = "eager"
+    moe_implementation: str = "eager"
+    cross_entropy_loss_implementation: str = "eager"
+    rms_norm_implementation: str = "eager"
+    swiglu_mlp_implementation: str = "eager"
+    rotary_pos_emb_implementation: str = "eager"
+    load_balancing_loss_implementation: str = "eager"
+    rms_norm_gated_implementation: str = "eager"
+    causal_conv1d_implementation: str = "eager"
+    chunk_gated_delta_rule_implementation: str = "eager"
+
+    # OmniModel-specific: paths to the split-checkpoint modules/graph configs
+    modules_config_path: Optional[str] = None
+    train_graph_path: Optional[str] = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.strategy != "veomni":
+            raise ValueError(f"VeOmni OmniModel engine requires strategy='veomni', got {self.strategy!r}")
+        if self.ulysses_parallel_size != 1:
+            raise NotImplementedError("VeOmni OmniModel backend does not support Ulysses SP yet.")
+
+
+@dataclass
+class VeOmniOmniActorConfig(DiffusionActorConfig):
+    """Actor config for BAGEL on the VeOmni OmniModel backend."""
+
+    strategy: str = "veomni_omni"
+    veomni_omni_config: VeOmniOmniEngineConfig = field(default_factory=VeOmniOmniEngineConfig)
+    optim: VeOmniDiffusionOptimizerConfig = field(default_factory=VeOmniDiffusionOptimizerConfig)
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.engine = self.veomni_omni_config
