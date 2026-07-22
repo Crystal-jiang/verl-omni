@@ -112,6 +112,43 @@ class BagelTrainingConfig:
         )
 
 
+def _sdpa_eager(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    attn_mask: Optional[Tensor] = None,
+    is_causal: bool = False,
+) -> Tensor:
+    """Manual scaled-dot-product attention (eager) for NPU compatibility.
+
+    NPU's ``aclnnFlashAttentionScore`` kernel fails to tile for BAGEL's packed
+    boolean attention masks (errno 561103), and ``torch.backends.cuda.sdp_kernel``
+    is not honoured by torch_npu. This computes attention explicitly to avoid the
+    flash kernel entirely.
+
+    Args:
+        q, k, v: ``(B, H, L, D)`` query/key/value tensors.
+        attn_mask: boolean tensor broadcastable to ``(B, H, Lq, Lk)`` where ``True``
+            keeps a position and ``False`` masks it out.
+        is_causal: apply a lower-triangular causal mask.
+
+    Returns:
+        ``(B, H, Lq, D)`` attention output.
+    """
+    scale = q.size(-1) ** -0.5
+    scores = torch.matmul(q, k.transpose(-2, -1)) * scale
+    if is_causal:
+        lq, lk = scores.shape[-2], scores.shape[-1]
+        causal = torch.tril(
+            torch.ones(lq, lk, dtype=torch.bool, device=scores.device), diagonal=lk - lq
+        )
+        scores = scores.masked_fill(~causal, float("-inf"))
+    if attn_mask is not None:
+        scores = scores.masked_fill(~attn_mask, float("-inf"))
+    attn = torch.softmax(scores, dim=-1).to(v.dtype)
+    return torch.matmul(attn, v)
+
+
 def get_flattened_position_ids(img_h: int, img_w: int, patch_size: int, max_num_patches_per_side: int) -> torch.Tensor:
     """Compute flattened 2-D position IDs for latent patches.
 
@@ -285,13 +322,16 @@ class BagelMoTAttention(nn.Module):
         k_normed = k_normed.transpose(1, 2)
         v = v.transpose(1, 2)
 
+        # NPU flash-attention kernel (aclnnFlashAttentionScore) fails to tile for
+        # BAGEL's packed boolean attention masks, and sdp_kernel is not honoured by
+        # torch_npu; use the manual eager attention helper above instead of SDPA.
         if L_ctx > 0:
             if key_padding_mask is not None and not key_padding_mask.all():
                 # Official BAGEL packs prompts, so padded prompt keys do not exist there.
                 # Mask them in both branches to match packed attention semantics.
                 text_key_mask = key_padding_mask[:, :L_ctx].view(B, 1, 1, L_ctx)
                 causal_mask = torch.ones(L_ctx, L_ctx, dtype=torch.bool, device=hidden_states.device).tril()
-                text_out = F.scaled_dot_product_attention(
+                text_out = _sdpa_eager(
                     q_normed[:, :, :L_ctx],
                     k_normed[:, :, :L_ctx],
                     v[:, :, :L_ctx],
@@ -300,7 +340,7 @@ class BagelMoTAttention(nn.Module):
                 )
                 # key_padding_mask: True = valid key, broadcast as (B,1,1,L).
                 img_attn_mask = key_padding_mask.view(B, 1, 1, L)
-                img_out = F.scaled_dot_product_attention(
+                img_out = _sdpa_eager(
                     q_normed[:, :, L_ctx:],
                     k_normed,
                     v,
@@ -308,13 +348,13 @@ class BagelMoTAttention(nn.Module):
                     is_causal=False,
                 )
             else:
-                text_out = F.scaled_dot_product_attention(
+                text_out = _sdpa_eager(
                     q_normed[:, :, :L_ctx],
                     k_normed[:, :, :L_ctx],
                     v[:, :, :L_ctx],
                     is_causal=True,
                 )
-                img_out = F.scaled_dot_product_attention(
+                img_out = _sdpa_eager(
                     q_normed[:, :, L_ctx:],
                     k_normed,
                     v,
@@ -322,7 +362,7 @@ class BagelMoTAttention(nn.Module):
                 )
             attn_out = torch.cat([text_out, img_out], dim=2)
         else:
-            attn_out = F.scaled_dot_product_attention(
+            attn_out = _sdpa_eager(
                 q_normed,
                 k_normed,
                 v,

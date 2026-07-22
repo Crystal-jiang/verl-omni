@@ -66,7 +66,7 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 device_name = get_device_name()
 
 
-@EngineRegistry.register(model_type="diffusion_model", backend=["veomni_omni"], device=["cuda"])
+@EngineRegistry.register(model_type="diffusion_model", backend=["veomni_omni"], device=["cuda", "npu"])
 class VeOmniOmniEngine(BaseEngine):
     """VeOmni-backed OmniModel diffusion training engine for verl-omni RL loops.
 
@@ -231,7 +231,7 @@ class VeOmniOmniEngine(BaseEngine):
                 enable_reentrant=self.engine_config.enable_reentrant,
             ),
             accelerator=accelerator,
-            training_task="offline_training",
+
         )
         train_args._train_steps = self.optimizer_config.total_training_steps
 
@@ -407,16 +407,16 @@ class VeOmniOmniEngine(BaseEngine):
     def prepare_model_inputs(self, micro_batch: TensorDict, step: int):
         latents = micro_batch["all_latents"]
         timesteps = micro_batch["all_timesteps"]
-        prompt_embeds = micro_batch["prompt_embeds"]
-        prompt_embeds_mask = micro_batch["prompt_embeds_mask"]
-        negative_prompt_embeds = micro_batch["negative_prompt_embeds"]
-        negative_prompt_embeds_mask = micro_batch["negative_prompt_embeds_mask"]
+        prompt_embeds = micro_batch.get("prompt_embeds", None)
+        prompt_embeds_mask = micro_batch.get("prompt_embeds_mask", None)
+        negative_prompt_embeds = micro_batch.get("negative_prompt_embeds", None)
+        negative_prompt_embeds_mask = micro_batch.get("negative_prompt_embeds_mask", None)
         sp_size = self.ulysses_sequence_parallel_size if self.use_ulysses_sp else 1
 
-        if prompt_embeds.is_nested:
+        if prompt_embeds is not None and prompt_embeds.is_nested:
             prompt_embeds, prompt_embeds_mask = self._unpad_nested_embeds(prompt_embeds, prompt_embeds_mask)
 
-        if sp_size > 1:
+        if prompt_embeds is not None and sp_size > 1:
             prompt_embeds, prompt_embeds_mask = self._pad_embeds_for_sp(prompt_embeds, prompt_embeds_mask, sp_size)
 
         if isinstance(negative_prompt_embeds, torch.Tensor) and negative_prompt_embeds.is_nested:
@@ -705,33 +705,26 @@ class VeOmniOmniEngine(BaseEngine):
         omni_model = self.module.omni
         params = {}
 
-        # Map module-name prefixes to the rollout-expected "transformer." prefix
+        # Map module-name prefixes to the rollout-expected prefix (without "transformer.")
         _MODULE_PREFIX_MAP = {
-            "bagel_qwen2_mot": "transformer",
-            "bagel_flow_connector": "transformer",
+            "bagel_qwen2_mot": "",
+            "bagel_flow_connector": "",
         }
 
         for name, param in omni_model.named_parameters():
-            # Skip frozen parameters — rollout only needs the trained model
-            if not param.requires_grad and "moe_gen" not in name and "llm2vae" not in name and "vae2llm" not in name:
-                # Still need frozen params for rollout weight sync
-                pass
-
-            # Remap fqn: omni.bagel_qwen2_mot.model.layers.0... → transformer.layers.0...
             remapped = name
             for src_prefix, dst_prefix in _MODULE_PREFIX_MAP.items():
                 full_prefix = f"{src_prefix}."
                 if remapped.startswith(full_prefix):
                     remapped = remapped[len(full_prefix) :]
-                    # Strip "model." from qwen2_mot path: model.layers.0 → layers.0
                     if src_prefix == "bagel_qwen2_mot" and remapped.startswith("model."):
                         remapped = remapped[len("model.") :]
-                    remapped = f"{dst_prefix}.{remapped}"
+                    if dst_prefix:
+                        remapped = f"{dst_prefix}.{remapped}"
                     break
 
             params[remapped] = param
 
-        # Convert to state dict format compatible with FSDPCheckpointManager
         params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
 
         if self._is_offload_param:
@@ -799,6 +792,8 @@ class EngineEvalModeCtx(BaseEngineCtx):
         except ImportError:
             pass
         super().__exit__(exc_type, exc_value, traceback)
+        gc.collect()
+        aggressive_empty_cache(force_sync=True)
 
 
 class EngineTrainModeCtx(BaseEngineCtx):
@@ -814,3 +809,5 @@ class EngineTrainModeCtx(BaseEngineCtx):
         assert isinstance(self.engine, VeOmniOmniEngine)
         self.engine.optimizer_zero_grad()
         super().__exit__(exc_type, exc_value, traceback)
+        gc.collect()
+        aggressive_empty_cache(force_sync=True)

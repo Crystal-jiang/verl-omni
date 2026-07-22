@@ -38,6 +38,7 @@ from typing import Any, Optional
 
 import torch
 import torch.nn as nn
+from veomni.models.seed_omni.graphs.dispatch import call_graph_endpoint, unwrap_graph_module
 
 logger = logging.getLogger(__name__)
 
@@ -185,12 +186,24 @@ class BagelOmniModuleWrapper(nn.Module):
         eoi_emb = self.embed_tokens(eoi_ids)
 
         # 3. Latent projection via flow_connector.embed_latent
-        latent_embeds_dict = self._flow_connector.embed_latent(
-            latents=hidden_states,
-            position_ids=latent_pos_ids,
-            timesteps=timestep,
+        # VeOmni's embed_latent expects packed 2-D inputs (total_tokens, dim)
+        # with 1-D position_ids / timesteps (one value per latent token), so
+        # flatten the batch dimension here and restore it afterwards for the
+        # packed-sequence builder (which iterates per sample).
+        packed_latents = hidden_states.reshape(B * L_latent, -1)
+        packed_pos_ids = latent_pos_ids.reshape(-1)
+        packed_timesteps = timestep.unsqueeze(1).expand(-1, L_latent).reshape(-1)
+        # Route embed_latent through wrapped.__call__ so FSDP2 unshard fires
+        # (calling the method directly bypasses the FSDP2 pre-forward hook and
+        # leaves vae2llm's weight as a sharded DTensor -> addmm mixed-type error).
+        fc_raw = unwrap_graph_module(self._flow_connector, module_name="bagel_flow_connector")
+        latent_embeds_dict = call_graph_endpoint(
+            self._flow_connector,
+            fc_raw,
+            method="embed_latent",
+            kwargs={"latents": packed_latents, "position_ids": packed_pos_ids, "timesteps": packed_timesteps},
         )
-        latent_embeds = latent_embeds_dict["latent_embeds"]
+        latent_embeds = latent_embeds_dict["latent_embeds"].reshape(B, L_latent, -1)
 
         # 4. Build packed sequence and per-sample metadata
         (
@@ -211,20 +224,47 @@ class BagelOmniModuleWrapper(nn.Module):
             dev,
         )
 
-        # 5. Run MoT backbone — triggers FSDP2 hooks on each decoder layer
-        backbone = self._backbone
-        backbone_out = backbone(
-            packed_sequence=packed_sequence,
-            sample_lens=sample_lens,
-            attention_mask=attention_masks,
-            packed_position_ids=packed_position_ids,
-            packed_und_token_indexes=packed_und_indexes,
-            packed_gen_token_indexes=packed_gen_indexes,
-        )
-        if hasattr(backbone_out, "packed_query_sequence"):
-            packed_output = backbone_out.packed_query_sequence
-        else:
-            packed_output = backbone_out
+        # 5. Run MoT backbone via the qwen2_mot *module*'s __call__ (not the bare
+        # backbone) so module-level FSDP2 params (norm / rotary_emb) get unsharded
+        # — only the per-layer FSDP2 units would fire if we called self._backbone
+        # directly. Route through call_graph_endpoint so the module's `forward`
+        # (training-style kwargs) runs under __call__.
+        #
+        # The engine wraps old_log_prob / ref-logprob in an eval context, which
+        # sets backbone.training=False and makes BagelQwen2MoTBackbone.forward
+        # dispatch to _forward_packed_inference (generation path, different
+        # signature). Force the inner backbone back into train mode for the
+        # call so it dispatches to _forward_packed_train (matching our kwargs),
+        # and disable gradient checkpointing when grad is disabled (checkpoint
+        # requires backward).
+        mot_raw = unwrap_graph_module(self._qwen2_mot, module_name="bagel_qwen2_mot")
+        inner_backbone = self._backbone
+        prev_training = inner_backbone.training
+        prev_ckpt = getattr(inner_backbone, "gradient_checkpointing", False)
+        if not torch.is_grad_enabled():
+            # train(True) recursively sets the decoder layers too — they have the
+            # same train/inference dispatch and would otherwise stay in eval mode.
+            inner_backbone.train(True)
+            inner_backbone.gradient_checkpointing = False
+        try:
+            mot_out = call_graph_endpoint(
+                self._qwen2_mot,
+                mot_raw,
+                method="forward",
+                kwargs={
+                    "packed_sequence": packed_sequence,
+                    "sample_lens": sample_lens,
+                    "attention_mask": attention_masks,
+                    "packed_position_ids": packed_position_ids,
+                    "packed_und_token_indexes": packed_und_indexes,
+                    "packed_gen_token_indexes": packed_gen_indexes,
+                },
+            )
+        finally:
+            inner_backbone.train(prev_training)
+            inner_backbone.gradient_checkpointing = prev_ckpt
+        # BagelQwen2MoT.forward returns {"hidden_states": packed_query_sequence}.
+        packed_output = mot_out["hidden_states"] if isinstance(mot_out, dict) else mot_out
 
         # 6. Extract latent hidden states from packed output
         latent_hidden = self._extract_latent_hidden(
@@ -236,7 +276,14 @@ class BagelOmniModuleWrapper(nn.Module):
         )
 
         # 7. Decode velocity via flow_connector.decode_velocity
-        velocity_dict = self._flow_connector.decode_velocity(hidden_states=latent_hidden)
+        # Route through wrapped.__call__ so FSDP2 unshard fires (same reason as
+        # embed_latent above — llm2vae is a sharded Linear).
+        velocity_dict = call_graph_endpoint(
+            self._flow_connector,
+            fc_raw,
+            method="decode_velocity",
+            kwargs={"hidden_states": latent_hidden},
+        )
         velocity = velocity_dict["velocity"]
 
         return (velocity,)

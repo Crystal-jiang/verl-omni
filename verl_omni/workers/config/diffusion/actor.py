@@ -69,7 +69,7 @@ class VeOmniDiffusionEngineConfig(EngineConfig):
     _mutable_fields = EngineConfig._mutable_fields | {"ulysses_parallel_size"}
 
     # VeOmni diffusion backend only supports FSDP2.
-    strategy: str = "veomni_omni"
+    strategy: str = "veomni"
     fsdp_size: int = -1
     ulysses_parallel_size: int = 1
     expert_parallel_size: int = 1
@@ -96,14 +96,31 @@ class VeOmniDiffusionEngineConfig(EngineConfig):
     causal_conv1d_implementation: str = "eager"
     chunk_gated_delta_rule_implementation: str = "eager"
 
-    # OmniModel-specific: paths to the split-checkpoint modules/graph configs
-    modules_config_path: Optional[str] = None
-    train_graph_path: Optional[str] = None
+    def __post_init__(self):
+        super().__post_init__()
+        if self.strategy != "veomni":
+            raise ValueError(f"VeOmni diffusion engine requires strategy='veomni', got {self.strategy!r}")
+        if self.ulysses_parallel_size != 1:
+            raise NotImplementedError("VeOmni Qwen-Image diffusion backend does not support Ulysses SP yet.")
+
+
+@dataclass
+class VeOmniDiffusionOptimizerConfig(OptimizerConfig):
+    optimizer: str = "adamw"
+    lr_min: float = 0.0
+    lr_start: float = 0.0
+    lr_decay_ratio: float = 1.0
+    lr_scheduler_type: str = "constant"
+    eps: float = 1e-8
+    fused: bool = False
 
     def __post_init__(self):
         super().__post_init__()
-        if self.strategy != "veomni_omni":
-            raise ValueError(f"VeOmni OmniModel engine requires strategy='veomni_omni', got {self.strategy!r}")
+        if self.lr_scheduler_type not in {"constant", "linear", "cosine"}:
+            raise ValueError(
+                f"Invalid VeOmni lr_scheduler_type={self.lr_scheduler_type!r}; "
+                "expected one of ['constant', 'linear', 'cosine']."
+            )
 
 
 @dataclass
@@ -188,7 +205,7 @@ class VeOmniOmniEngineConfig(EngineConfig):
 
     _mutable_fields = EngineConfig._mutable_fields | {"ulysses_parallel_size"}
 
-    strategy: str = "veomni"
+    strategy: str = "veomni_omni"
     fsdp_size: int = -1
     ulysses_parallel_size: int = 1
     expert_parallel_size: int = 1
@@ -221,8 +238,8 @@ class VeOmniOmniEngineConfig(EngineConfig):
 
     def __post_init__(self):
         super().__post_init__()
-        if self.strategy != "veomni":
-            raise ValueError(f"VeOmni OmniModel engine requires strategy='veomni', got {self.strategy!r}")
+        if self.strategy != "veomni_omni":
+            raise ValueError(f"VeOmni OmniModel engine requires strategy='veomni_omni', got {self.strategy!r}")
         if self.ulysses_parallel_size != 1:
             raise NotImplementedError("VeOmni OmniModel backend does not support Ulysses SP yet.")
 

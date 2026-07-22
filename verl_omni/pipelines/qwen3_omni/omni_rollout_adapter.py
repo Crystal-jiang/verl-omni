@@ -20,8 +20,14 @@ already owns.
 
 from vllm_omni.model_executor.models.qwen3_omni.pipeline import (
     QWEN3_OMNI_PIPELINE,
-    QWEN3_OMNI_THINKER_ONLY_PIPELINE,
 )
+
+try:
+    from vllm_omni.model_executor.models.qwen3_omni.pipeline import (
+        QWEN3_OMNI_THINKER_ONLY_PIPELINE,
+    )
+except ImportError:
+    QWEN3_OMNI_THINKER_ONLY_PIPELINE = None
 
 from verl_omni.pipelines.model_base import OmniRolloutPipelineBase
 
@@ -54,8 +60,9 @@ class Qwen3OmniRolloutAdapter(OmniRolloutPipelineBase):
             list: Per-stage pipeline topology objects from vLLM-Omni.
         """
         if pipeline_mode == "thinker_only":
+            if QWEN3_OMNI_THINKER_ONLY_PIPELINE is None:
+                return [QWEN3_OMNI_PIPELINE.stages[0]]
             stages = list(QWEN3_OMNI_THINKER_ONLY_PIPELINE.stages)
-            # Guard against upstream changes that silently add stages.
             assert len(stages) == 1, (
                 f"Expected 1 stage in thinker-only pipeline, got {len(stages)}. "
                 "vLLM-Omni may have changed the pipeline definition."

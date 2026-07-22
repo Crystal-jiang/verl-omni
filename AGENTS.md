@@ -79,6 +79,59 @@ Review comments from agent bots (e.g., gemini-code-assist) can be outdated or wr
 
 ---
 
+## 3. Verification Commands
+
+Run these in order before submitting a PR:
+
+```bash
+# 1. Lint + format (ruff lint, ruff format, mypy, autogen-trainer-cfg, naming checks, compileall)
+pre-commit run --all-files --show-diff-on-failure --color=always
+
+# 2. CPU unit tests (files named *_on_cpu.py only)
+pytest -s -x --asyncio-mode=auto tests/
+
+# 3. Sanity checks (license, docstrings, structure, device API, DataProto usage)
+pytest -s -x tests/special_sanity
+
+# 4. GPU smoke tests (requires GPUs)
+bash tests/gpu_smoke/run_gpu_smoke_tests.sh --num-gpus 4
+```
+
+### Test file naming
+
+CPU-runnable tests **must** be named `*_on_cpu.py`. CI discovers them via `pytest.ini` with `python_files = *_on_cpu.py`. Tests without this suffix are skipped in the CPU unit test workflow.
+
+### Trainer config generation
+
+The pre-commit hook `autogen-trainer-cfg` runs `scripts/generate_trainer_config.sh`, which regenerates `verl_omni/trainer/config/_generated_*.yaml`. If you modify any source config under `verl_omni/trainer/config/`, the generated files must also be updated — the hook will fail if `git diff` shows drift. **Do not edit `_generated_*.yaml` files directly.**
+
+### Naming conventions enforced by CI
+
+- Use `verl`, not `veRL`.
+- Use `SGLang` or `sglang`, not `Sglang`, `sgLang`, etc.
+
+---
+
+## 4. Architecture Map
+
+| Directory | Purpose |
+|---|---|
+| `verl_omni/trainer/` | Entry points: `main_diffusion.py`, `main_omni.py`. Hydra configs under `config/`. |
+| `verl_omni/pipelines/` | Model adapters (Qwen-Image, SD3.5, BAGEL, Qwen3-Omni, etc.) |
+| `verl_omni/workers/` | Rollout (vllm-omni), training engines (FSDP2, VeOmni) |
+| `verl_omni/agent_loop/` | Diffusion agent loop and rollout seed logic |
+| `verl_omni/reward_loop/` | Reward computation (visual, OCR, multi-reward) |
+| `examples/` | Runnable training recipes per algorithm (FlowGRPO, DanceGRPO, GSPO, DPO, etc.) |
+| `tests/` | Mirrors source layout. `special_sanity/` = CI gates, `gpu_smoke/` = GPU tests, `special_e2e/` = end-to-end recipes |
+
+Training is launched via Hydra, e.g. `python3 -m verl_omni.trainer.main_diffusion` with config overrides on the command line.
+
+### Dependency pins
+
+`.github/vllm_omni_pin.txt` and `.github/verl_pin.txt` pin git commits for `vllm-omni` and `verl` respectively. CI and install instructions read from these files.
+
+---
+
 ## Domain-Specific Guides
 
 Do not modify code in these areas without first reading and following the
