@@ -66,6 +66,45 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 device_name = get_device_name()
 
 
+class _MultiOptimizerCheckpointAdapter:
+    """Adapter that gives VeOmni's thin ``MultiOptimizer`` proxy a
+    ``state_dict``/``load_state_dict`` surface for verl's ``FSDPCheckpointManager``.
+
+    VeOmni's ``OmniTrainer`` aggregates per-module optimizers behind a proxy
+    (``veomni.trainer.omni.omni_trainer.MultiOptimizer``) that intentionally omits
+    ``state_dict``/``load_state_dict`` — VeOmni delegates optimizer checkpointing
+    to per-module DCP callbacks. verl-omni's engine instead drives checkpointing
+    through verl's ``FSDPCheckpointManager``, which assumes a single optimizer
+    with ``state_dict()``. This adapter bridges that gap by exposing each
+    sub-optimizer's state dict under its module name, so each can be restored
+    verbatim (a flat merge would break ``load_state_dict`` because PyTorch matches
+    ``param_groups`` by position/length).
+
+    Every attribute except ``state_dict``/``load_state_dict`` is delegated to the
+    underlying proxy, so ``step``/``zero_grad``/``param_groups``/``optimizers``
+    and VeOmni's ``_is_multi_optimizer`` flag (used by ``_iter_inner_optimizers``
+    in ``offload_optimizer``/``load_optimizer``) keep working unchanged.
+    """
+
+    def __init__(self, multi_optimizer):
+        self._multi = multi_optimizer
+
+    def __getattr__(self, name):
+        return getattr(self._multi, name)
+
+    def state_dict(self):
+        return {
+            name: opt.state_dict()
+            for name, opt in self._multi.optimizers.items()
+            if any(len(group.get("params", [])) > 0 for group in opt.param_groups)
+        }
+
+    def load_state_dict(self, state_dict):
+        for name, opt in self._multi.optimizers.items():
+            if name in state_dict:
+                opt.load_state_dict(state_dict[name])
+
+
 @EngineRegistry.register(model_type="diffusion_model", backend=["veomni_omni"], device=["cuda", "npu"])
 class VeOmniOmniEngine(BaseEngine):
     """VeOmni-backed OmniModel diffusion training engine for verl-omni RL loops.
@@ -358,6 +397,13 @@ class VeOmniOmniEngine(BaseEngine):
 
     def initialize(self):
         self._build_model_optimizer()
+        # VeOmni's OmniTrainer produces a thin MultiOptimizer proxy that lacks
+        # state_dict()/load_state_dict(); wrap it so verl's FSDPCheckpointManager
+        # (which calls self.optimizer.state_dict()) can save/load each sub-optimizer.
+        if getattr(self.optimizer, "_is_multi_optimizer", False) and not callable(
+            getattr(self.optimizer, "state_dict", None)
+        ):
+            self.optimizer = _MultiOptimizerCheckpointAdapter(self.optimizer)
         self.checkpoint_manager = FSDPCheckpointManager(
             model=self.module,
             optimizer=self.optimizer,
