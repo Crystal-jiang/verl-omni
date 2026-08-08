@@ -141,6 +141,14 @@ class vLLMOmniHttpServer(vLLMHttpServer):
     # -----------------------------------------------------------------------
 
     async def run_server(self, args: argparse.Namespace):
+        # On NPU, make vllm-omni CustomOp layers without a forward_npu impl
+        # fall back to forward_native (pure PyTorch) instead of raising.
+        from verl_omni.workers.rollout.vllm_rollout.npu_utils import (
+            patch_custom_op_npu_native_fallback,
+        )
+
+        patch_custom_op_npu_native_fallback()
+
         engine_args = OmniEngineArgs.from_cli_args(args)
         engine_args = asdict(engine_args)
 
@@ -183,8 +191,13 @@ class vLLMOmniHttpServer(vLLMHttpServer):
         # rollout_attn_backend only exists on the diffusion rollout config, not AR text rollouts.
         attn_backend = getattr(self.config, "rollout_attn_backend", None)
         if attn_backend is not None:
-            engine_args["diffusion_attention_backend"] = attn_backend
-            logger.info("Setting diffusion_attention_backend=%s from rollout config", attn_backend)
+            # Use the config form (not the --diffusion-attention-backend shorthand):
+            # vllm-omni pre-resolves the shorthand into diffusion_attention_config in
+            # async_omni_engine, but the shorthand kwarg also leaks into the stage
+            # engine_args, triggering a "mutually exclusive" ValueError in
+            # normalize_omni_diffusion_kwargs. Setting the config directly avoids this.
+            engine_args["diffusion_attention_config"] = {"default": {"backend": attn_backend}}
+            logger.info("Setting diffusion_attention_config.default.backend=%s from rollout config", attn_backend)
 
         engine_client = AsyncOmni(**engine_args)
         app = build_app(args)

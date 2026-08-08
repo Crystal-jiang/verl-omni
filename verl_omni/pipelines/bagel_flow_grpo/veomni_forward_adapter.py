@@ -66,6 +66,19 @@ class BagelOmniConfig:
     head_dim: int = 128
     patch_latent_dim: int = 64
 
+    def save_pretrained(self, save_directory: str, **kwargs) -> None:
+        """Save config as JSON, compatible with HF ``PretrainedConfig.save_pretrained``."""
+        import json
+        import os
+
+        from dataclasses import asdict
+
+        os.makedirs(save_directory, exist_ok=True)
+        config_dict = asdict(self)
+        config_dict["model_type"] = "bagel_omni"
+        with open(os.path.join(save_directory, "config.json"), "w") as f:
+            json.dump(config_dict, f, indent=2)
+
     @classmethod
     def from_submodule_configs(cls, text_encoder_cfg, flow_connector_cfg, qwen2_mot_cfg) -> "BagelOmniConfig":
         """Build from VeOmni sub-module config objects."""
@@ -107,6 +120,9 @@ class BagelOmniModuleWrapper(nn.Module):
 
     _no_split_modules = ["BagelQwen2MoTDecoderLayer"]
     supports_gradient_checkpointing = True
+
+    def can_generate(self) -> bool:
+        return False
 
     def __init__(self, omni_model: nn.Module, config: BagelOmniConfig):
         super().__init__()

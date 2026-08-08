@@ -45,6 +45,14 @@ class vLLMOmniColocateWorkerExtension(CustomPipelineWorkerExtension):
         # 1. patch for Lora
         VLLMOmniHijack.hijack()
 
+        # 2. On NPU, make vllm-omni CustomOp layers without forward_npu fall
+        #    back to forward_native (pure PyTorch) instead of raising.
+        from verl_omni.workers.rollout.vllm_rollout.npu_utils import (
+            patch_custom_op_npu_native_fallback,
+        )
+
+        patch_custom_op_npu_native_fallback()
+
         return super().__new__(cls)
 
     def _get_standard_weight_model_and_config(self):

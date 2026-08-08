@@ -40,6 +40,34 @@ def _is_npu_platform() -> bool:
         return False
 
 
+def patch_custom_op_npu_native_fallback() -> None:
+    """Patch ``CustomOp.dispatch_forward`` so that on NPU, subclasses that don't
+    override ``forward_npu`` fall back to ``forward_native`` instead of raising
+    ``NotImplementedError``.
+
+    vllm-omni's BAGEL layers (e.g. ``MoTRMSNorm``) implement ``forward_native``
+    and ``forward_cuda`` but not ``forward_npu``; the pure-PyTorch native path
+    works correctly on Ascend NPU.
+    """
+    try:
+        from vllm_omni.diffusion.layers.custom_op import CustomOp
+    except Exception:
+        return
+
+    _base_forward_npu = CustomOp.forward_npu
+    _orig_dispatch = CustomOp.dispatch_forward
+
+    def dispatch_forward(self):
+        method = _orig_dispatch(self)
+        # If dispatched to the base forward_npu (not overridden by the subclass,
+        # so it would raise NotImplementedError), fall back to forward_native.
+        if getattr(method, '__func__', None) is _base_forward_npu:
+            return self.forward_native
+        return method
+
+    CustomOp.dispatch_forward = dispatch_forward
+
+
 # ---------------------------------------------------------------------------
 # NPU memory allocator
 # ---------------------------------------------------------------------------

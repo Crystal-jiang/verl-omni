@@ -51,6 +51,36 @@ class FlowMatchSDEDiscreteScheduler(FlowMatchEulerDiscreteScheduler):
     and diffusers v0.37 branch.
     """
 
+    def index_for_timestep(self, timestep, schedule_timesteps=None):
+        """Robust timestep lookup using ``torch.isclose`` instead of exact ``==``.
+
+        The default diffusers implementation uses exact equality, which fails when
+        the timestep comes from the rollout (stored in a different dtype / after
+        device round-trip) and doesn't bit-exactly match the scheduler's
+        ``self.timesteps`` (float32).
+        """
+        if schedule_timesteps is None:
+            schedule_timesteps = self.timesteps
+        if isinstance(timestep, torch.Tensor):
+            timestep = timestep.float().item()
+        target = torch.tensor(float(timestep), device=schedule_timesteps.device, dtype=schedule_timesteps.dtype)
+        indices = torch.isclose(
+            schedule_timesteps.float(), target.float(), rtol=1e-3, atol=1e-3
+        ).nonzero()
+        if len(indices) == 0:
+            import logging
+
+            logging.getLogger(__name__).error(
+                "index_for_timestep: no match for timestep=%s in schedule_timesteps=%s",
+                timestep,
+                schedule_timesteps.tolist() if hasattr(schedule_timesteps, "tolist") else schedule_timesteps,
+            )
+            # Fall back to nearest index by absolute distance
+            distances = (schedule_timesteps.float() - target.float()).abs()
+            return int(distances.argmin().item())
+        pos = 1 if len(indices) > 1 else 0
+        return indices[pos].item()
+
     def step(
         self,
         model_output: torch.FloatTensor,
